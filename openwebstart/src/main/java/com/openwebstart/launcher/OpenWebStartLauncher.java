@@ -2,6 +2,7 @@ package com.openwebstart.launcher;
 
 import com.install4j.api.launcher.StartupNotification;
 import com.install4j.runtime.installer.helper.InstallerUtil;
+import com.openwebstart.agent.AgentConfig;
 import com.openwebstart.install4j.Install4JUtils;
 import com.openwebstart.proxy.windows.WindowsProxyUtils;
 import net.adoptopenjdk.icedteaweb.JavaSystemProperties;
@@ -42,7 +43,7 @@ public class OpenWebStartLauncher {
 
     public static void main(String... args) {
         final List<String> arguments = new ArrayList<>(Arrays.asList(args));
-        if (!InstallerUtil.isMacOS()) {
+        if (!InstallerUtil.isMacOS() || AgentConfig.isAgentMode() || AgentConfig.hasDirectCliLaunchTarget(args)) {
             LOG.info("Starting OWS from dir {} with main args {}.", Install4JUtils.installationDirectory(), arguments);
             PhaseTwoWebStartLauncher.main(arguments.toArray(new String[0]));
         } else {

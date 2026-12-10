@@ -1,5 +1,7 @@
 package com.openwebstart.launcher;
 
+import com.openwebstart.agent.AgentConfig;
+import com.openwebstart.agent.AgentEvents;
 import com.openwebstart.install4j.Install4JUpdateHandler;
 import com.openwebstart.install4j.Install4JUtils;
 import com.openwebstart.jvm.ui.dialogs.DialogFactory;
@@ -43,6 +45,17 @@ public class PhaseTwoWebStartLauncher {
     private static final List<String> optionsToSkip = Arrays.asList(CommandLineOptions.NOFORK.getOption(), CommandLineOptions.VIEWER.getOption(), consoleOption);
 
     public static void main(final String... args) {
+        final AgentConfig agentConfig = AgentConfig.parseAndActivate(args);
+        if (agentConfig.isAgentModeEnabled()) {
+            System.setProperty(AgentConfig.PROP_AGENT_MODE, "true");
+        }
+        final java.util.Map<String, Object> startFields = new java.util.LinkedHashMap<>();
+        startFields.put("agent_mode", agentConfig.isAgentModeEnabled());
+        startFields.put("dry_run", agentConfig.isDryRun());
+        startFields.put("steering_enabled", agentConfig.isSteeringEnabled());
+        startFields.put("forwarded_args", agentConfig.getForwardedArgs());
+        AgentEvents.emit("stage1_start", startFields);
+
         // to enable https connection to tunnel through proxy with auth.
         // Applies to install4j update check via a proxy with authentication.
         // https://www.oracle.com/java/technologies/javase/8u111-relnotes.html
@@ -74,7 +87,7 @@ public class PhaseTwoWebStartLauncher {
             LOG.error("Initial configuration was not checked. This normally happens on Windows systems if you start OWS from the IDE.", e);
         }
 
-        if (UpdatePanelConfigConstants.isAutoUpdateActivated(config)) {
+        if (!agentConfig.isAgentModeEnabled() && UpdatePanelConfigConstants.isAutoUpdateActivated(config)) {
             getNonDaemonExecutorService().execute(() -> {
                 try {
                     new Install4JUpdateHandler(UpdatePanelConfigConstants.getUpdateScheduleForLauncher(config)).triggerPossibleUpdate();
@@ -90,7 +103,7 @@ public class PhaseTwoWebStartLauncher {
         // we MUST fork in order to start the application with the jvm from the JVM Manager
         JNLPRuntime.setForkingStrategy(ALWAYS);
 
-        final List<String> bootArgs = skipNotRelevantArgs(args);
+        final List<String> bootArgs = skipNotRelevantArgs(agentConfig.getForwardedArgs().toArray(new String[0]));
 
         Install4JUpdateHandler.waitForUpdate();
 

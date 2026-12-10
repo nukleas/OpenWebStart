@@ -1,5 +1,6 @@
 package com.openwebstart.jvm.ui.dialogs;
 
+import com.openwebstart.agent.AgentConfig;
 import com.openwebstart.controlpanel.ButtonPanelFactory;
 import com.openwebstart.jvm.runtimes.LocalJavaRuntime;
 import com.openwebstart.jvm.runtimes.RemoteJavaRuntime;
@@ -43,6 +44,10 @@ public class DialogFactory {
     }
 
     private static boolean handleYesNoDialogEdtConform(final String title, final String message) {
+        if (AgentConfig.isAgentMode()) {
+            System.err.println("[OWS-AGENT] Non-interactive mode declining prompt '" + title + "': " + message);
+            return false;
+        }
         return handleEdtConform(new YesNoDialog(title, message));
     }
 
@@ -71,6 +76,10 @@ public class DialogFactory {
     }
 
     public static void showConfirmDialog(final String title, final String message) {
+        if (AgentConfig.isAgentMode()) {
+            System.err.println("[OWS-AGENT] Non-interactive mode suppressing confirm dialog '" + title + "': " + message);
+            return;
+        }
         final ModalDialog dialog = new ModalDialog();
         dialog.setTitle(title);
         final JLabel messageLabel = new JLabel(message);

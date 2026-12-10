@@ -1,5 +1,6 @@
 package com.openwebstart.jvm.ui.dialogs;
 
+import com.openwebstart.agent.AgentConfig;
 import com.openwebstart.http.DownloadInputStream;
 import com.openwebstart.http.DownloadType;
 import com.openwebstart.jvm.runtimes.RemoteJavaRuntime;
@@ -22,6 +23,9 @@ import java.awt.Dimension;
 public class RuntimeDownloadDialog extends ModalDialog {
 
     public static void showDownloadDialog(final RemoteJavaRuntime remoteRuntime, final DownloadInputStream inputStream) {
+        if (AgentConfig.isAgentMode()) {
+            return;
+        }
         try {
             SwingUtilities.invokeLater(() -> {
                 final RuntimeDownloadDialog downloadDialog = new RuntimeDownloadDialog(remoteRuntime, inputStream);

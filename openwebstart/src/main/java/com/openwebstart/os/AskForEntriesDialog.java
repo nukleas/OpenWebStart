@@ -1,5 +1,6 @@
 package com.openwebstart.os;
 
+import com.openwebstart.agent.AgentConfig;
 import com.openwebstart.controlpanel.ButtonPanelFactory;
 import com.openwebstart.controlpanel.FormPanel;
 import com.openwebstart.ui.ModalDialog;
@@ -56,6 +57,9 @@ public class AskForEntriesDialog extends ModalDialog {
     }
 
     public AskForEntriesDialogResult showAndWaitForResult() {
+        if (AgentConfig.isAgentMode()) {
+            return new AskForEntriesDialogResult(false, false);
+        }
         showAndWait();
         return new AskForEntriesDialogResult(desktopCheckBox.isSelected(), menuCheckBox.isSelected());
     }

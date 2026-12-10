@@ -1,5 +1,7 @@
 package com.openwebstart.ui;
 
+import com.openwebstart.agent.AgentConfig;
+import com.openwebstart.agent.AgentEvents;
 import com.openwebstart.jvm.ui.Images;
 import net.adoptopenjdk.icedteaweb.Assert;
 import net.adoptopenjdk.icedteaweb.i18n.Translator;
@@ -41,6 +43,15 @@ public class ErrorDialog extends DialogWithDetails {
     }
 
     public static void show(final String message, final Exception error) {
+        if (AgentConfig.isAgentMode()) {
+            LOG.error("Agent mode suppressing error dialog: " + message, error);
+            final java.util.Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            fields.put("message", message);
+            fields.put("error", error != null ? error.toString() : null);
+            AgentEvents.emit("error_dialog_suppressed", fields);
+            System.err.println("[OWS-AGENT] ERROR: " + message + (error != null ? " (" + error + ")" : ""));
+            return;
+        }
         final Runnable dialogHandler = () -> new ErrorDialog(message, error).showAndWait();
 
         if (SwingUtils.isEventDispatchThread()) {

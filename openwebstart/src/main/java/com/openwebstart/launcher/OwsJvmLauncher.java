@@ -1,8 +1,13 @@
 package com.openwebstart.launcher;
 
+import com.openwebstart.agent.AgentConfig;
+import com.openwebstart.agent.AgentEvents;
+import com.openwebstart.agent.SteerableBoot;
 import com.openwebstart.config.OwsDefaultsProvider;
+import com.openwebstart.func.ResultWithInput;
 import com.openwebstart.install4j.Install4JUtils;
 import com.openwebstart.jvm.LocalRuntimeManager;
+import com.openwebstart.jvm.localfinder.JdkFinder;
 import com.openwebstart.jvm.runtimes.LocalJavaRuntime;
 import com.openwebstart.jvm.runtimes.Vendor;
 import com.openwebstart.jvm.ui.dialogs.DialogFactory;
@@ -98,6 +103,20 @@ public class OwsJvmLauncher implements JvmLauncher {
         if (jres.isEmpty()) {
             jres.add(getDefaultJRE());
         }
+        final String explicitJvmPath = AgentConfig.getCurrent().getJvmPath();
+        if (explicitJvmPath != null) {
+            final Path jvmRoot = Paths.get(explicitJvmPath).toAbsolutePath().normalize();
+            final List<ResultWithInput<Path, LocalJavaRuntime>> found = JdkFinder.findLocalRuntimes(jvmRoot);
+            final Optional<LocalJavaRuntime> runtime = found.stream()
+                    .filter(ResultWithInput::isSuccessful)
+                    .map(ResultWithInput::getResult)
+                    .findFirst();
+            if (runtime.isPresent()) {
+                LOG.info("Using explicit --jvm-path runtime {}", runtime.get());
+                return Optional.of(new RuntimeInfo(runtime.get(), jres.get(0)));
+            }
+            throw new IllegalStateException("No valid JVM found at --jvm-path: " + jvmRoot);
+        }
         for (JREDesc jre : jres) {
             final VersionString version = JvmVersionUtils.fromJnlp(jre.getVersion());
             final Vendor vendor = Vendor.fromStringOrAny(jre.getVendor());
@@ -158,6 +177,7 @@ public class OwsJvmLauncher implements JvmLauncher {
             vmArgs.addAll(vmArgsFromDeploymentProp);
         }
         vmArgs.addAll(vmArgumentsFromEnv());
+        vmArgs.addAll(AgentConfig.getCurrent().toStage2VmArgs());
         // to allow https connection to tunnel through proxy with auth
         // https://www.oracle.com/java/technologies/javase/8u111-relnotes.html
         // https://stackoverflow.com/questions/41806422/java-web-start-unable-to-tunnel-through-proxy-since-java-8-update-111
@@ -166,7 +186,18 @@ public class OwsJvmLauncher implements JvmLauncher {
         final String pathToJavaBinary = JavaExecutableFinder.findJavaExecutable(javaRuntime.getJavaHome());
         final VersionId version = javaRuntime.getVersion();
 
-        LocalRuntimeManager.touch(javaRuntime);
+        final java.util.Map<String, Object> jvmResolved = new java.util.LinkedHashMap<>();
+        jvmResolved.put("java_home", javaRuntime.getJavaHome().toString());
+        jvmResolved.put("java_binary", pathToJavaBinary);
+        jvmResolved.put("version", version.toString());
+        jvmResolved.put("vendor", javaRuntime.getVendor().getName());
+        jvmResolved.put("jnlp", jnlpFile.getFileLocation() != null ? jnlpFile.getFileLocation().toString() : null);
+        AgentEvents.emit("jvm_resolved", jvmResolved);
+        AgentEvents.writeStatusFile(AgentConfig.getCurrent().getStatusFile(), jvmResolved);
+
+        if (AgentConfig.getCurrent().getJvmPath() == null) {
+            LocalRuntimeManager.touch(javaRuntime);
+        }
 
         String blackListedJnlpProperties = getPropertyNames(vmArgsFromDeploymentProp);
 
@@ -268,14 +299,34 @@ public class OwsJvmLauncher implements JvmLauncher {
     ) throws IOException {
         final List<String> commands = new LinkedList<>();
 
+        final AgentConfig agentConfig = AgentConfig.getCurrent();
+        final String mainClass = agentConfig.isSteeringEnabled() ? SteerableBoot.class.getName() : Boot.class.getName();
+
         commands.add(quoteIfRequired(pathToJavaBinary));
         commands.add(quoteIfRequired("-Xbootclasspath/a:" + pathToJar));
         commands.addAll(vmArgs);
         commands.addAll(getRemoteDebuggingArgs());
-        commands.add(Boot.class.getName());
+        commands.add(mainClass);
         commands.addAll(javawsArgs);
 
         LOG.info("About to launch process with command:\n{}", String.join(" ", commands));
+
+        if (agentConfig.isDryRun()) {
+            final java.util.Map<String, Object> plan = new java.util.LinkedHashMap<>();
+            plan.put("state", "dry_run");
+            plan.put("main_class", mainClass);
+            plan.put("java_binary", pathToJavaBinary);
+            plan.put("openwebstart_jar", pathToJar);
+            plan.put("command", commands);
+            plan.put("steering_enabled", agentConfig.isSteeringEnabled());
+            if (agentConfig.isSteeringEnabled()) {
+                plan.put("steer_bind", agentConfig.getSteerBind());
+                plan.put("steer_port", agentConfig.getSteerPort());
+            }
+            AgentEvents.emitAlways("dry_run", plan);
+            AgentEvents.writeStatusFile(agentConfig.getStatusFile(), plan);
+            return;
+        }
 
         final ProcessBuilder pb = new ProcessBuilder();
         final Map<String, String> env = pb.environment();
@@ -289,7 +340,31 @@ public class OwsJvmLauncher implements JvmLauncher {
                 .inheritIO()
                 .start();
 
+        final long childPid = AgentEvents.extractPid(p);
+        final java.util.Map<String, Object> started = new java.util.LinkedHashMap<>();
+        started.put("state", "running");
+        started.put("pid", childPid);
+        started.put("main_class", mainClass);
+        started.put("command", commands);
+        if (agentConfig.isSteeringEnabled()) {
+            started.put("steer_bind", agentConfig.getSteerBind());
+            started.put("steer_port", agentConfig.getSteerPort());
+            if (agentConfig.getSteerPort() > 0) {
+                started.put("steer_url", "http://" + agentConfig.getSteerBind() + ":" + agentConfig.getSteerPort());
+            }
+        }
+        AgentEvents.emit("stage2_started", started);
+        AgentEvents.writeStatusFile(agentConfig.getStatusFile(), started);
+
         ProcessUtils.waitForSafely(p);
+
+        final int exitCode = p.exitValue();
+        final java.util.Map<String, Object> exited = new java.util.LinkedHashMap<>();
+        exited.put("state", "exited");
+        exited.put("pid", childPid);
+        exited.put("exit_code", exitCode);
+        AgentEvents.emit("stage2_exited", exited);
+        AgentEvents.writeStatusFile(agentConfig.getStatusFile(), exited);
     }
 
     private Optional<String> getOwsExecutablePath(final String exeName) {
@@ -331,7 +406,7 @@ public class OwsJvmLauncher implements JvmLauncher {
         final String[] classpathElements = classPath.split(Pattern.quote(pathSeparator));
 
         final List<File> jarCandidates = Arrays.stream(classpathElements)
-                .filter((e) -> e.endsWith("openwebstart.jar"))
+                .filter(OwsJvmLauncher::isOpenWebStartJarPath)
                 .filter((e) -> !e.startsWith(javaHome))
                 .map(File::new)
                 .filter(File::exists)
@@ -346,6 +421,17 @@ public class OwsJvmLauncher implements JvmLauncher {
         } else {
             throw new IllegalStateException("openwebstart jar not found in classpath");
         }
+    }
+
+    private static boolean isOpenWebStartJarPath(final String entry) {
+        final String name = new File(entry).getName();
+        if ("openwebstart.jar".equals(name)) {
+            return true;
+        }
+        return name.startsWith("openwebstart-")
+                && name.endsWith(".jar")
+                && !name.endsWith("-sources.jar")
+                && !name.startsWith("original-");
     }
 
     private static File canonicalFile(File file) {
