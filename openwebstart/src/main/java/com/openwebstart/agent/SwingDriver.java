@@ -74,72 +74,78 @@ public final class SwingDriver {
     }
 
     public List<Map<String, Object>> listWindows() throws Exception {
-        return onEdt(new Callable<List<Map<String, Object>>>() {
-            @Override
-            public List<Map<String, Object>> call() {
-                final List<Map<String, Object>> result = new ArrayList<>();
-                final Window[] windows = Window.getWindows();
-                for (int i = 0; i < windows.length; i++) {
-                    final Window w = windows[i];
-                    final Map<String, Object> item = new LinkedHashMap<>();
-                    item.put("index", i);
-                    item.put("title", windowTitle(w));
-                    item.put("name", w.getName());
-                    item.put("accessible_name", accessibleName(w));
-                    item.put("class", w.getClass().getName());
-                    item.put("showing", w.isShowing());
-                    item.put("visible", w.isVisible());
-                    item.put("focused", w.isFocused());
-                    item.put("active", w.isActive());
-                    item.put("bounds", boundsMap(w.getBounds()));
+        final List<Window> windows = AppContextSupport.getAllWindows();
+        final List<Map<String, Object>> result = new ArrayList<>();
+        for (int i = 0; i < windows.size(); i++) {
+            final int index = i;
+            final Window w = windows.get(i);
+            final Map<String, Object> item = AppContextSupport.invokeOnTargetEdt(w, new Callable<Map<String, Object>>() {
+                @Override
+                public Map<String, Object> call() {
+                    final Map<String, Object> map = new LinkedHashMap<>();
+                    map.put("index", index);
+                    map.put("title", windowTitle(w));
+                    map.put("name", w.getName());
+                    map.put("accessible_name", accessibleName(w));
+                    map.put("class", w.getClass().getName());
+                    map.put("showing", w.isShowing());
+                    map.put("visible", w.isVisible());
+                    map.put("focused", w.isFocused());
+                    map.put("active", w.isActive());
+                    map.put("bounds", boundsMap(w.getBounds()));
                     final String sessionError = detectSessionError(w);
                     if (sessionError != null) {
-                        item.put("session_error", sessionError);
+                        map.put("session_error", sessionError);
                     }
-                    result.add(item);
+                    return map;
                 }
-                return result;
-            }
-        });
+            });
+            result.add(item);
+        }
+        return result;
     }
 
     public Map<String, Object> dumpTree(final String windowFilter, final int maxDepth) throws Exception {
         final int effectiveDepth = maxDepth > 0 ? Math.min(maxDepth, 40) : 16;
-        return onEdt(new Callable<Map<String, Object>>() {
-            @Override
-            public Map<String, Object> call() {
-                final List<Map<String, Object>> trees = new ArrayList<>();
-                for (Window w : Window.getWindows()) {
+        final List<Window> windows = AppContextSupport.getAllWindows();
+        final List<Map<String, Object>> trees = new ArrayList<>();
+        for (final Window w : windows) {
+            final Map<String, Object> tree = AppContextSupport.invokeOnTargetEdt(w, new Callable<Map<String, Object>>() {
+                @Override
+                public Map<String, Object> call() {
                     if (!w.isDisplayable() && !w.isShowing()) {
-                        continue;
+                        return null;
                     }
                     if (windowFilter != null && !windowFilter.trim().isEmpty()) {
                         final String needle = windowFilter.trim().toLowerCase(Locale.ROOT);
                         final String title = windowTitle(w).toLowerCase(Locale.ROOT);
                         final String acc = accessibleName(w).toLowerCase(Locale.ROOT);
                         if (!title.contains(needle) && !acc.contains(needle)) {
-                            continue;
+                            return null;
                         }
                     }
-                    trees.add(serializeComponent(w, 0, effectiveDepth));
+                    return serializeComponent(w, 0, effectiveDepth);
                 }
-                final Map<String, Object> response = new LinkedHashMap<>();
-                response.put("ok", true);
-                response.put("window_count", trees.size());
-                response.put("windows", trees);
-                return response;
+            });
+            if (tree != null) {
+                trees.add(tree);
             }
-        });
+        }
+        final Map<String, Object> response = new LinkedHashMap<>();
+        response.put("ok", true);
+        response.put("window_count", trees.size());
+        response.put("windows", trees);
+        return response;
     }
 
     public byte[] captureScreenshotPng(final String windowFilter) throws Exception {
-        return onEdt(new Callable<byte[]>() {
+        final Window target = selectWindowForScreenshot(windowFilter);
+        if (target == null) {
+            throw new IllegalStateException("No showing window available for screenshot");
+        }
+        return AppContextSupport.invokeOnTargetEdt(target, new Callable<byte[]>() {
             @Override
             public byte[] call() throws Exception {
-                final Window target = selectWindowForScreenshot(windowFilter);
-                if (target == null) {
-                    throw new IllegalStateException("No showing window available for screenshot");
-                }
                 final int w = Math.max(1, target.getWidth());
                 final int h = Math.max(1, target.getHeight());
                 final BufferedImage image = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
@@ -166,10 +172,67 @@ public final class SwingDriver {
             return executeWait(request, locator);
         }
 
-        return onEdt(new Callable<Map<String, Object>>() {
+        if ("checkpoint".equals(action)) {
+            final String windowName = locator != null ? asString(locator.get("name")) : null;
+            final Path saved = saveCheckpointPng(stepId, windowName);
+            return ok("screenshot", saved.toString());
+        }
+
+        if ("focus".equals(action)) {
+            final WindowMatch match = findWindowOrSurfaceAcrossAppContexts(locator);
+            if (match == null) {
+                final String targetName = locator != null ? asString(locator.get("name")) : "";
+                throw new IllegalArgumentException("No window or surface found matching '" + targetName + "'");
+            }
+            return AppContextSupport.invokeOnTargetEdt(match.root, new Callable<Map<String, Object>>() {
+                @Override
+                public Map<String, Object> call() {
+                    rootWindow = match.root;
+                    focusedSurface = match.surface;
+                    if (match.root instanceof Frame) {
+                        ((Frame) match.root).setState(Frame.NORMAL);
+                    }
+                    match.root.setVisible(true);
+                    match.root.toFront();
+                    match.root.requestFocus();
+                    if (match.surface instanceof JInternalFrame) {
+                        final JInternalFrame internal = (JInternalFrame) match.surface;
+                        internal.toFront();
+                        try {
+                            internal.setSelected(true);
+                        } catch (Exception ignored) {
+                            // non-fatal
+                        }
+                    }
+                    final Map<String, Object> res = ok("focused", windowTitle(match.root));
+                    res.put("surface", match.surface.getClass().getSimpleName());
+                    return res;
+                }
+            });
+        }
+
+        if ("press".equals(action)) {
+            final String key = asString(request.get("key"));
+            if (key.isEmpty()) {
+                throw new IllegalArgumentException("press action requires 'key'");
+            }
+            final Window targetWin = (rootWindow != null && rootWindow.isShowing()) ? rootWindow : findDefaultShowingWindow();
+            return AppContextSupport.invokeOnTargetEdt(targetWin, new Callable<Map<String, Object>>() {
+                @Override
+                public Map<String, Object> call() {
+                    dispatchKeyCombo(key);
+                    return ok("pressed", key);
+                }
+            });
+        }
+
+        assertHealthySessionAcrossAppContexts();
+
+        final Window dispatchWindow = resolveDispatchWindow(locator);
+        return AppContextSupport.invokeOnTargetEdt(dispatchWindow, new Callable<Map<String, Object>>() {
             @Override
             public Map<String, Object> call() throws Exception {
-                return executeOnEdt(action, stepId, request, locator);
+                return executeOnEdt(action, stepId, request, locator, dispatchWindow);
             }
         });
     }
@@ -183,23 +246,34 @@ public final class SwingDriver {
         String lastError = null;
 
         while (System.currentTimeMillis() <= deadline) {
-            final AtomicReference<Boolean> visibleRef = new AtomicReference<>(Boolean.FALSE);
-            final AtomicReference<String> errorRef = new AtomicReference<>(null);
-            onEdt(new Callable<Void>() {
-                @Override
-                public Void call() {
-                    try {
-                        final Component comp = resolve(locator);
-                        visibleRef.set(comp != null && comp.isShowing());
-                    } catch (RuntimeException e) {
-                        visibleRef.set(Boolean.FALSE);
-                        errorRef.set(e.getMessage());
+            boolean visible = false;
+            lastError = null;
+            try {
+                if (isFrame) {
+                    final WindowMatch match = findWindowOrSurfaceAcrossAppContexts(locator);
+                    visible = match != null && AppContextSupport.invokeOnTargetEdt(match.root, new Callable<Boolean>() {
+                        @Override
+                        public Boolean call() {
+                            return match.surface.isShowing();
+                        }
+                    });
+                } else {
+                    final Window dispatchWin = resolveDispatchWindow(locator);
+                    if (dispatchWin != null) {
+                        visible = AppContextSupport.invokeOnTargetEdt(dispatchWin, new Callable<Boolean>() {
+                            @Override
+                            public Boolean call() {
+                                final Component comp = resolveInWindow(locator, dispatchWin);
+                                return comp != null && comp.isShowing();
+                            }
+                        });
                     }
-                    return null;
                 }
-            });
-            lastError = errorRef.get();
-            if (visibleRef.get() == wantVisible) {
+            } catch (Exception e) {
+                visible = false;
+                lastError = e.getMessage();
+            }
+            if (visible == wantVisible) {
                 return ok("state", expected.isEmpty() ? "visible" : expected);
             }
             Thread.sleep(200L);
@@ -214,54 +288,10 @@ public final class SwingDriver {
             final String action,
             final String stepId,
             final Map<String, Object> request,
-            final Map<String, Object> locator
+            final Map<String, Object> locator,
+            final Window dispatchWindow
     ) throws Exception {
-        if ("focus".equals(action)) {
-            final WindowMatch match = findWindowOrSurface(locator);
-            if (match == null) {
-                final String targetName = locator != null ? asString(locator.get("name")) : "";
-                throw new IllegalArgumentException("No window or surface found matching '" + targetName + "'");
-            }
-            this.rootWindow = match.root;
-            this.focusedSurface = match.surface;
-            if (match.root instanceof Frame) {
-                ((Frame) match.root).setState(Frame.NORMAL);
-            }
-            match.root.setVisible(true);
-            match.root.toFront();
-            match.root.requestFocus();
-            if (match.surface instanceof JInternalFrame) {
-                final JInternalFrame internal = (JInternalFrame) match.surface;
-                internal.toFront();
-                try {
-                    internal.setSelected(true);
-                } catch (Exception ignored) {
-                    // non-fatal
-                }
-            }
-            final Map<String, Object> res = ok("focused", windowTitle(match.root));
-            res.put("surface", match.surface.getClass().getSimpleName());
-            return res;
-        }
-
-        if ("press".equals(action)) {
-            final String key = asString(request.get("key"));
-            if (key.isEmpty()) {
-                throw new IllegalArgumentException("press action requires 'key'");
-            }
-            dispatchKeyCombo(key);
-            return ok("pressed", key);
-        }
-
-        if ("checkpoint".equals(action)) {
-            final String windowName = locator != null ? asString(locator.get("name")) : null;
-            final Path saved = saveCheckpointPng(stepId, windowName);
-            return ok("screenshot", saved.toString());
-        }
-
-        assertHealthySession();
-
-        final Component target = resolve(locator);
+        final Component target = resolveInWindow(locator, dispatchWindow);
 
         if ("click".equals(action) || "expand".equals(action)) {
             performClick(target);
@@ -479,7 +509,23 @@ public final class SwingDriver {
         throw new IllegalArgumentException("Unsupported key: '" + token + "'");
     }
 
-    private Component resolve(final Map<String, Object> locator) {
+    private Window resolveDispatchWindow(final Map<String, Object> locator) throws Exception {
+        if (locator != null) {
+            final String role = asString(locator.get("role"));
+            if ("frame".equalsIgnoreCase(role) || "window".equalsIgnoreCase(role)) {
+                final WindowMatch match = findWindowOrSurfaceAcrossAppContexts(locator);
+                if (match != null) {
+                    return match.root;
+                }
+            }
+        }
+        if (rootWindow != null && rootWindow.isShowing()) {
+            return rootWindow;
+        }
+        return findDefaultShowingWindow();
+    }
+
+    private Component resolveInWindow(final Map<String, Object> locator, final Window dispatchWindow) {
         if (locator == null) {
             throw new IllegalArgumentException("Locator is required");
         }
@@ -492,31 +538,34 @@ public final class SwingDriver {
         final Integer row = asOptionalInt(locator.get("row"));
 
         if ("frame".equalsIgnoreCase(role) || "window".equalsIgnoreCase(role)) {
-            final WindowMatch match = findWindowOrSurface(locator);
-            if (match == null) {
+            if (dispatchWindow == null) {
                 throw new IllegalArgumentException("No frame/window found matching '" + name + "'");
             }
-            return match.surface;
+            if (!name.isEmpty()) {
+                final String needle = name.toLowerCase(Locale.ROOT);
+                if (windowTitle(dispatchWindow).toLowerCase(Locale.ROOT).contains(needle)
+                        || accessibleName(dispatchWindow).toLowerCase(Locale.ROOT).contains(needle)) {
+                    return dispatchWindow;
+                }
+                final Component sub = findSubSurface(dispatchWindow, needle);
+                if (sub != null) {
+                    return sub;
+                }
+                throw new IllegalArgumentException("No frame/window found matching '" + name + "'");
+            }
+            return dispatchWindow;
         }
 
-        final Component searchRoot = focusedSurface != null ? focusedSurface : findDefaultShowingWindow();
+        final Component searchRoot = (focusedSurface != null && dispatchWindow == rootWindow)
+                ? focusedSurface
+                : dispatchWindow;
         if (searchRoot == null) {
             throw new IllegalStateException("No showing window available");
         }
 
         List<Component> matches = findAll(searchRoot, role, name);
-        if (matches.isEmpty() && rootWindow != null && rootWindow != searchRoot) {
-            matches = findAll(rootWindow, role, name);
-        }
-        if (matches.isEmpty()) {
-            for (Window w : Window.getWindows()) {
-                if (w.isShowing() && w != searchRoot && w != rootWindow) {
-                    matches = findAll(w, role, name);
-                    if (!matches.isEmpty()) {
-                        break;
-                    }
-                }
-            }
+        if (matches.isEmpty() && dispatchWindow != null && dispatchWindow != searchRoot) {
+            matches = findAll(dispatchWindow, role, name);
         }
         if (matches.isEmpty()) {
             throw new IllegalArgumentException("No " + role + " named '" + name + "' found");
@@ -531,36 +580,53 @@ public final class SwingDriver {
         return matches.get(0);
     }
 
-    private WindowMatch findWindowOrSurface(final Map<String, Object> locator) {
+    private WindowMatch findWindowOrSurfaceAcrossAppContexts(final Map<String, Object> locator) throws Exception {
         final String name = locator != null
                 ? firstNonEmpty(asString(locator.get("name")), asString(locator.get("title")))
                 : "";
         final String needle = name.toLowerCase(Locale.ROOT);
-        final Window[] windows = Window.getWindows();
-        // Prefer most recently created showing windows (reverse order)
-        for (int i = windows.length - 1; i >= 0; i--) {
-            final Window w = windows[i];
-            if (!w.isShowing()) {
-                continue;
-            }
-            if (needle.isEmpty()) {
-                return new WindowMatch(w, w);
-            }
-            if (windowTitle(w).toLowerCase(Locale.ROOT).contains(needle)
-                    || accessibleName(w).toLowerCase(Locale.ROOT).contains(needle)) {
-                return new WindowMatch(w, w);
+        final List<Window> windows = AppContextSupport.getAllWindows();
+
+        // 1. Prefer most recently created showing windows (skip SharedOwnerFrame unless explicitly named)
+        for (int i = windows.size() - 1; i >= 0; i--) {
+            final Window w = windows.get(i);
+            final WindowMatch match = AppContextSupport.invokeOnTargetEdt(w, new Callable<WindowMatch>() {
+                @Override
+                public WindowMatch call() {
+                    if (!w.isShowing()) {
+                        return null;
+                    }
+                    if (needle.isEmpty()) {
+                        return w.getClass().getName().contains("SharedOwnerFrame") ? null : new WindowMatch(w, w);
+                    }
+                    if (windowTitle(w).toLowerCase(Locale.ROOT).contains(needle)
+                            || accessibleName(w).toLowerCase(Locale.ROOT).contains(needle)) {
+                        return new WindowMatch(w, w);
+                    }
+                    return null;
+                }
+            });
+            if (match != null) {
+                return match;
             }
         }
-        // Check JInternalFrames or named containers inside showing windows (Oracle Forms MDI sub-windows)
+
+        // 2. Check JInternalFrames or named containers inside showing windows (Oracle Forms MDI sub-windows)
         if (!needle.isEmpty()) {
-            for (int i = windows.length - 1; i >= 0; i--) {
-                final Window w = windows[i];
-                if (!w.isShowing()) {
-                    continue;
-                }
-                final Component sub = findSubSurface(w, needle);
-                if (sub != null) {
-                    return new WindowMatch(w, sub);
+            for (int i = windows.size() - 1; i >= 0; i--) {
+                final Window w = windows.get(i);
+                final WindowMatch match = AppContextSupport.invokeOnTargetEdt(w, new Callable<WindowMatch>() {
+                    @Override
+                    public WindowMatch call() {
+                        if (!w.isShowing()) {
+                            return null;
+                        }
+                        final Component sub = findSubSurface(w, needle);
+                        return sub != null ? new WindowMatch(w, sub) : null;
+                    }
+                });
+                if (match != null) {
+                    return match;
                 }
             }
         }
@@ -749,12 +815,17 @@ public final class SwingDriver {
         throw new IllegalArgumentException("Target " + comp.getClass().getName() + " has no readable value");
     }
 
-    private void assertHealthySession() {
-        for (Window w : Window.getWindows()) {
-            if (!w.isShowing()) {
-                continue;
-            }
-            final String err = detectSessionError(w);
+    private void assertHealthySessionAcrossAppContexts() throws Exception {
+        for (final Window w : AppContextSupport.getAllWindows()) {
+            final String err = AppContextSupport.invokeOnTargetEdt(w, new Callable<String>() {
+                @Override
+                public String call() {
+                    if (!w.isShowing()) {
+                        return null;
+                    }
+                    return detectSessionError(w);
+                }
+            });
             if (err != null) {
                 throw new IllegalStateException(err);
             }
@@ -764,12 +835,22 @@ public final class SwingDriver {
     private String detectSessionError(final Component comp) {
         final StringBuilder blob = new StringBuilder();
         blob.append(accessibleName(comp)).append(' ');
+        blob.append(accessibleDescription(comp)).append(' ');
+        if (comp instanceof JComponent) {
+            blob.append(nullSafe(((JComponent) comp).getToolTipText())).append(' ');
+        }
         if (comp instanceof Dialog) {
             blob.append(nullSafe(((Dialog) comp).getTitle())).append(' ');
         } else if (comp instanceof JLabel) {
             blob.append(nullSafe(((JLabel) comp).getText())).append(' ');
         } else if (comp instanceof JTextComponent) {
             blob.append(nullSafe(((JTextComponent) comp).getText())).append(' ');
+        } else {
+            // Reflective getText() for Oracle EWT / fndswing.jar labels (e.g., LWLabel, VLabel)
+            final String reflectiveText = tryReflectiveGetText(comp);
+            if (reflectiveText != null) {
+                blob.append(reflectiveText).append(' ');
+            }
         }
         final String lower = blob.toString().toLowerCase(Locale.ROOT);
         for (String[] entry : SESSION_ERROR_MARKERS) {
@@ -798,10 +879,10 @@ public final class SwingDriver {
         return path;
     }
 
-    private Window selectWindowForScreenshot(final String windowFilter) {
+    private Window selectWindowForScreenshot(final String windowFilter) throws Exception {
         if (windowFilter != null && !windowFilter.trim().isEmpty()) {
             final Map<String, Object> loc = Collections.<String, Object>singletonMap("name", windowFilter);
-            final WindowMatch match = findWindowOrSurface(loc);
+            final WindowMatch match = findWindowOrSurfaceAcrossAppContexts(loc);
             if (match != null) {
                 return match.root;
             }
@@ -813,10 +894,16 @@ public final class SwingDriver {
     }
 
     private Window findDefaultShowingWindow() {
-        final Window[] windows = Window.getWindows();
-        for (int i = windows.length - 1; i >= 0; i--) {
-            if (windows[i].isShowing()) {
-                return windows[i];
+        final List<Window> windows = AppContextSupport.getAllWindows();
+        for (int i = windows.size() - 1; i >= 0; i--) {
+            final Window w = windows.get(i);
+            if (w.isShowing() && !w.getClass().getName().contains("SharedOwnerFrame")) {
+                return w;
+            }
+        }
+        for (int i = windows.size() - 1; i >= 0; i--) {
+            if (windows.get(i).isShowing()) {
+                return windows.get(i);
             }
         }
         return null;
@@ -832,6 +919,10 @@ public final class SwingDriver {
         final String accName = accessibleName(comp);
         if (!accName.isEmpty()) {
             node.put("accessible_name", accName);
+        }
+        final String accDesc = accessibleDescription(comp);
+        if (!accDesc.isEmpty()) {
+            node.put("accessible_description", accDesc);
         }
         if (comp.getName() != null && !comp.getName().isEmpty()) {
             node.put("name", comp.getName());
@@ -884,7 +975,30 @@ public final class SwingDriver {
             final Object sel = ((JComboBox<?>) comp).getSelectedItem();
             return sel == null ? null : String.valueOf(sel);
         }
+        return tryReflectiveGetText(comp);
+    }
+
+    private static String tryReflectiveGetText(final Component comp) {
+        try {
+            final Method getText = comp.getClass().getMethod("getText");
+            if (getText.getParameterTypes().length == 0) {
+                final Object val = getText.invoke(comp);
+                return val == null ? null : String.valueOf(val);
+            }
+        } catch (Exception ignored) {
+            // not a text-bearing component
+        }
         return null;
+    }
+
+    private static String accessibleDescription(final Component comp) {
+        if (comp instanceof Accessible) {
+            final AccessibleContext ctx = ((Accessible) comp).getAccessibleContext();
+            if (ctx != null && ctx.getAccessibleDescription() != null) {
+                return ctx.getAccessibleDescription();
+            }
+        }
+        return "";
     }
 
     private static Map<String, Object> boundsMap(final Rectangle r) {

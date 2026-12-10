@@ -2,6 +2,8 @@ package com.openwebstart.launcher;
 
 import com.openwebstart.agent.AgentConfig;
 import com.openwebstart.agent.AgentEvents;
+import com.openwebstart.agent.AppContextSupport;
+import com.openwebstart.agent.SteerableBoot;
 import com.openwebstart.install4j.Install4JUpdateHandler;
 import com.openwebstart.install4j.Install4JUtils;
 import com.openwebstart.jvm.ui.dialogs.DialogFactory;
@@ -109,6 +111,23 @@ public class PhaseTwoWebStartLauncher {
 
         LOG.info("Calling ITW Boot with args {}.", bootArgs);
         Boot.main(bootArgs.toArray(new String[0]));
+
+        if (AppContextSupport.hasAliveAppWindows()) {
+            LOG.info("In-process JNLP application/applet windows are active; keeping JVM alive instead of calling System.exit(0).");
+            if (agentConfig.isSteeringEnabled() && !agentConfig.isDryRun()) {
+                final java.nio.file.Path artifactsDir = agentConfig.getSteerArtifacts() != null
+                        ? java.nio.file.Paths.get(agentConfig.getSteerArtifacts())
+                        : null;
+                SteerableBoot.startSteeringOnce(
+                        agentConfig.getSteerBind(),
+                        agentConfig.getSteerPort(),
+                        agentConfig.getSteerToken(),
+                        artifactsDir,
+                        agentConfig.getStatusFile()
+                );
+            }
+            return;
+        }
 
         System.exit(0);
     }

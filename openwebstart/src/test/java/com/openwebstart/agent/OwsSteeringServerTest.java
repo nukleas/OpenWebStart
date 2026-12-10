@@ -126,6 +126,82 @@ class OwsSteeringServerTest {
         assertEquals((byte) 'P', pngRes.bytes[1]);
     }
 
+    @Test
+    void drivesWindowInIsolatedAppContext(@TempDir final Path tempDir) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless(), "Requires non-headless Swing environment");
+
+        final java.util.concurrent.CountDownLatch created = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> initError = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<JFrame> isolatedFrameRef = new java.util.concurrent.atomic.AtomicReference<>();
+
+        final ThreadGroup appletGroup = new ThreadGroup("isolated-oracle-forms-group");
+        final Thread appletThread = new Thread(appletGroup, () -> {
+            try {
+                final Class<?> sunToolkit = Class.forName("sun.awt.SunToolkit");
+                sunToolkit.getMethod("createNewAppContext").invoke(null);
+                SwingUtilities.invokeAndWait(() -> {
+                    final JFrame f = new JFrame("Oracle Applications - EBSTST");
+                    final JPanel panel = new JPanel(new BorderLayout());
+                    final JTextField field = new JTextField(20);
+                    field.getAccessibleContext().setAccessibleName("Customer Name");
+                    final JLabel status = new JLabel("Ready");
+                    status.getAccessibleContext().setAccessibleName("Status");
+                    final JButton go = new JButton("Find");
+                    go.getAccessibleContext().setAccessibleName("Find");
+                    go.addActionListener(e -> status.setText("Found:" + field.getText()));
+                    panel.add(field, BorderLayout.NORTH);
+                    panel.add(status, BorderLayout.CENTER);
+                    panel.add(go, BorderLayout.SOUTH);
+                    f.setContentPane(panel);
+                    f.pack();
+                    f.setVisible(true);
+                    isolatedFrameRef.set(f);
+                });
+            } catch (Throwable t) {
+                initError.set(t);
+            } finally {
+                created.countDown();
+            }
+        }, "isolated-applet-init");
+        appletThread.start();
+        assertTrue(created.await(15, java.util.concurrent.TimeUnit.SECONDS), "Timed out creating isolated AppContext frame");
+        if (initError.get() != null) {
+            throw new RuntimeException(initError.get());
+        }
+
+        try {
+            server = new OwsSteeringServer("127.0.0.1", 0, null, tempDir);
+            server.start();
+
+            // Window in isolated AppContext must be visible from main AppContext HTTP server
+            final HttpResponse windowsRes = request("GET", server.getBaseUrl() + "/v1/windows", null, null);
+            assertEquals(200, windowsRes.status);
+            assertTrue(new String(windowsRes.bytes, StandardCharsets.UTF_8).contains("Oracle Applications - EBSTST"));
+
+            final HttpResponse treeRes = request("GET", server.getBaseUrl() + "/v1/tree?window=EBSTST", null, null);
+            assertEquals(200, treeRes.status);
+            assertTrue(new String(treeRes.bytes, StandardCharsets.UTF_8).contains("Customer Name"));
+
+            assertEquals(200, postAction("focus", locator("frame", "EBSTST"), null, null).status);
+            assertEquals(200, postAction("fill", locator("text", "Customer Name"), "TREASURY-BFS", null).status);
+            assertEquals(200, postAction("click", locator("push button", "Find"), null, null).status);
+            assertEquals(200, postAction("assert_value", locator("text", "Customer Name"), null, "TREASURY-BFS").status);
+            assertEquals(200, postAction("assert_text", locator("label", "Status"), null, "Found:TREASURY-BFS").status);
+
+            final HttpResponse pngRes = request("GET", server.getBaseUrl() + "/v1/screenshot?window=EBSTST", null, null);
+            assertEquals(200, pngRes.status);
+            assertTrue(pngRes.bytes.length > 8);
+        } finally {
+            final JFrame isolated = isolatedFrameRef.get();
+            if (isolated != null) {
+                AppContextSupport.invokeOnTargetEdt(isolated, () -> {
+                    isolated.dispose();
+                    return null;
+                });
+            }
+        }
+    }
+
     private HttpResponse postAction(final String action, final Map<String, Object> locator, final String value, final String expected) throws Exception {
         final Map<String, Object> req = new LinkedHashMap<>();
         req.put("step_id", "test-" + action);
