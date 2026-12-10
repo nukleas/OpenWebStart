@@ -202,6 +202,83 @@ class OwsSteeringServerTest {
         }
     }
 
+    @Test
+    void drivesOracleEwtVTextFieldViaKeyEventsAndRoutesEscapeToLightweightModal(@TempDir final Path tempDir) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless(), "Requires non-headless Swing environment");
+
+        final oracle.forms.ui.VTextField sourceField = new oracle.forms.ui.VTextField("Source Required", "EXISTING");
+        final java.util.concurrent.atomic.AtomicBoolean modalDismissed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<LWWindow> modalRef = new java.util.concurrent.atomic.AtomicReference<>();
+
+        SwingUtilities.invokeAndWait(() -> {
+            frame = new JFrame("Transactions (MASTER : USD)");
+            final JPanel root = new JPanel(new BorderLayout());
+            root.add(sourceField, BorderLayout.NORTH);
+
+            // Simulate an open Oracle EWT lightweight modal (e.g., Batch Sources LOV)
+            final LWWindow lovModal = new LWWindow();
+            final JTextField findField = new JTextField("%", 12);
+            findField.getAccessibleContext().setAccessibleName("Find");
+            findField.addKeyListener(new java.awt.event.KeyAdapter() {
+                @Override
+                public void keyPressed(final java.awt.event.KeyEvent e) {
+                    if (e.getKeyCode() == java.awt.event.KeyEvent.VK_ESCAPE) {
+                        modalDismissed.set(true);
+                        lovModal.setVisible(false);
+                    }
+                }
+            });
+            lovModal.add(findField);
+            lovModal.setVisible(false);
+            root.add(lovModal, BorderLayout.CENTER);
+            modalRef.set(lovModal);
+
+            frame.setContentPane(root);
+            frame.pack();
+            frame.setVisible(true);
+        });
+
+        server = new OwsSteeringServer("127.0.0.1", 0, null, tempDir);
+        server.start();
+
+        assertEquals(200, postAction("focus", locator("frame", "Transactions"), null, null).status);
+
+        // 1. Fill Oracle VTextField with tab=true -> must use KeyEvents and mark mDirty=true
+        final Map<String, Object> locWithTab = locator("text", "Source Required");
+        locWithTab.put("tab", true);
+        final HttpResponse fillRes = postAction("fill", locWithTab, "ZZZZ_INVALID", null);
+        assertEquals(200, fillRes.status, new String(fillRes.bytes, StandardCharsets.UTF_8));
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> fillBody = GSON.fromJson(new String(fillRes.bytes, StandardCharsets.UTF_8), LinkedHashMap.class);
+        assertEquals("oracle-ewt-keystrokes", fillBody.get("mode"));
+        assertTrue(sourceField.isMouseFocused());
+        assertTrue(sourceField.isDirty());
+        assertTrue(sourceField.isTabReceived());
+        assertEquals("ZZZZ_INVALID", sourceField.getText());
+
+        // 2. Empty-string fill("") must clear existing text and mark dirty
+        sourceField.clearDirty();
+        assertEquals(200, postAction("fill", locator("text", "Source Required"), "", null).status);
+        assertTrue(sourceField.isDirty());
+        assertEquals("", sourceField.getText());
+
+        // 3. Open lightweight modal and clear focus owner to simulate unfocused OS window, then press Escape
+        SwingUtilities.invokeAndWait(() -> {
+            modalRef.get().setVisible(true);
+            java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().clearGlobalFocusOwner();
+        });
+        final Map<String, Object> pressReq = new LinkedHashMap<>();
+        pressReq.put("step_id", "dismiss-lov");
+        pressReq.put("action", "press");
+        pressReq.put("key", "Escape");
+        final HttpResponse pressRes = request("POST", server.getBaseUrl() + "/v1/action", null, GSON.toJson(pressReq));
+        assertEquals(200, pressRes.status);
+        assertTrue(modalDismissed.get(), "Escape should route into the showing lightweight modal's focusable control");
+    }
+
+    private static final class LWWindow extends JPanel {
+    }
+
     private HttpResponse postAction(final String action, final Map<String, Object> locator, final String value, final String expected) throws Exception {
         final Map<String, Object> req = new LinkedHashMap<>();
         req.put("step_id", "test-" + action);

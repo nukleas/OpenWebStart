@@ -66,6 +66,7 @@ public final class SwingDriver {
     private final Path artifactsDir;
     private volatile Window rootWindow;
     private volatile Component focusedSurface;
+    private volatile Component lastInteractedComponent;
 
     public SwingDriver(final Path artifactsDir) {
         this.artifactsDir = artifactsDir != null
@@ -216,12 +217,14 @@ public final class SwingDriver {
             if (key.isEmpty()) {
                 throw new IllegalArgumentException("press action requires 'key'");
             }
-            final Window targetWin = (rootWindow != null && rootWindow.isShowing()) ? rootWindow : findDefaultShowingWindow();
+            final Window targetWin = findActiveModalOrDefaultWindow();
             return AppContextSupport.invokeOnTargetEdt(targetWin, new Callable<Map<String, Object>>() {
                 @Override
                 public Map<String, Object> call() {
-                    dispatchKeyCombo(key);
-                    return ok("pressed", key);
+                    final Component keyTarget = dispatchKeyCombo(key, targetWin);
+                    final Map<String, Object> res = ok("pressed", key);
+                    res.put("target", keyTarget.getClass().getName());
+                    return res;
                 }
             });
         }
@@ -350,6 +353,7 @@ public final class SwingDriver {
     }
 
     private void performClick(final Component target) {
+        this.lastInteractedComponent = target;
         if (target instanceof AbstractButton) {
             ((AbstractButton) target).doClick();
             return;
@@ -374,6 +378,7 @@ public final class SwingDriver {
     }
 
     private String performFillOrSelect(final Component target, final String value, final Map<String, Object> locator) {
+        this.lastInteractedComponent = target;
         final boolean sendTab = locator != null && Boolean.TRUE.equals(locator.get("tab"));
         if (target instanceof JComboBox) {
             final JComboBox<?> combo = (JComboBox<?>) target;
@@ -418,7 +423,15 @@ public final class SwingDriver {
             }
             return "awt-text";
         }
-        // Reflection fallback for Oracle Forms VTextField / custom controls with setText(String)
+        // Oracle Forms / EWT text controls (e.g., oracle.forms.ui.VTextField / LWTextComponent):
+        // LWTextComponent.setText(String) intentionally suppresses TextEvent.TEXT_VALUE_CHANGED
+        // so TextComponentItem never sets mDirty = true. Drive edits through AWT mouse-focus +
+        // selectAll() + VK_BACK_SPACE + per-character KeyEvents so Forms marks the item dirty
+        // and runs LOV / WHEN-VALIDATE-ITEM triggers on Tab.
+        if (isOracleEwtTextComponent(target)) {
+            return fillOracleEwtTextComponent(target, value, sendTab);
+        }
+        // Reflection fallback for other custom controls with setText(String)
         try {
             final Method setText = target.getClass().getMethod("setText", String.class);
             target.requestFocusInWindow();
@@ -430,23 +443,101 @@ public final class SwingDriver {
         } catch (Exception ignored) {
             // Fall through to synthetic keystrokes
         }
-        target.requestFocusInWindow();
-        for (int i = 0; i < value.length(); i++) {
-            final char ch = value.charAt(i);
-            target.dispatchEvent(new KeyEvent(target, KeyEvent.KEY_TYPED, System.currentTimeMillis(), 0, KeyEvent.VK_UNDEFINED, ch));
-        }
+        dispatchSyntheticFocusClick(target);
+        dispatchTypedString(target, value);
         if (sendTab) {
             dispatchKeyEvent(target, KeyEvent.VK_TAB, 0, '\t');
         }
         return "keystrokes";
     }
 
-    private void dispatchKeyCombo(final String combo) {
-        Component focusOwner = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
-        if (focusOwner == null) {
-            focusOwner = focusedSurface != null ? focusedSurface : rootWindow;
+    private String fillOracleEwtTextComponent(final Component target, final String value, final boolean sendTab) {
+        // 1. Move Forms logical cursor and keyboard focus to target
+        dispatchSyntheticFocusClick(target);
+
+        // 2. Clear existing text via selectAll() + Backspace so LWTextComponent fires TEXT_VALUE_CHANGED
+        final String before = tryReflectiveGetText(target);
+        if (before != null && !before.isEmpty()) {
+            final boolean selected = tryReflectiveInvoke(target, "selectAll");
+            if (!selected) {
+                dispatchKeyEvent(target, KeyEvent.VK_A, KeyEvent.CTRL_DOWN_MASK, KeyEvent.CHAR_UNDEFINED);
+            }
+            dispatchKeyEvent(target, KeyEvent.VK_BACK_SPACE, 0, '\b');
+            // Safety fallback if any characters remain after selectAll + Backspace
+            final String remaining = tryReflectiveGetText(target);
+            if (remaining != null && !remaining.isEmpty()) {
+                final int maxDeletes = Math.min(remaining.length() + 4, 512);
+                for (int i = 0; i < maxDeletes; i++) {
+                    final String cur = tryReflectiveGetText(target);
+                    if (cur == null || cur.isEmpty()) {
+                        break;
+                    }
+                    dispatchKeyEvent(target, KeyEvent.VK_BACK_SPACE, 0, '\b');
+                }
+            }
         }
-        if (focusOwner == null) {
+
+        // 3. Type new value character by character via KEY_PRESSED / KEY_TYPED / KEY_RELEASED
+        dispatchTypedString(target, value);
+
+        // 4. Optional Tab to trigger WHEN-VALIDATE-ITEM / LOV validation
+        if (sendTab) {
+            dispatchKeyEvent(target, KeyEvent.VK_TAB, 0, '\t');
+        }
+        return "oracle-ewt-keystrokes";
+    }
+
+    static boolean isOracleEwtTextComponent(final Component comp) {
+        if (comp == null) {
+            return false;
+        }
+        Class<?> c = comp.getClass();
+        while (c != null && c != Object.class) {
+            final String name = c.getName();
+            if ((name.startsWith("oracle.forms.") || name.startsWith("oracle.ewt."))
+                    && (name.contains("TextComponent") || name.contains("TextField") || name.contains("TextArea"))) {
+                return true;
+            }
+            c = c.getSuperclass();
+        }
+        return false;
+    }
+
+    private void dispatchSyntheticFocusClick(final Component target) {
+        final int cx = Math.max(1, target.getWidth() / 2);
+        final int cy = Math.max(1, target.getHeight() / 2);
+        final long now = System.currentTimeMillis();
+        target.dispatchEvent(new MouseEvent(target, MouseEvent.MOUSE_PRESSED, now, MouseEvent.BUTTON1_DOWN_MASK, cx, cy, 1, false, MouseEvent.BUTTON1));
+        target.dispatchEvent(new MouseEvent(target, MouseEvent.MOUSE_RELEASED, now + 5, 0, cx, cy, 1, false, MouseEvent.BUTTON1));
+        target.dispatchEvent(new MouseEvent(target, MouseEvent.MOUSE_CLICKED, now + 10, 0, cx, cy, 1, false, MouseEvent.BUTTON1));
+        target.requestFocusInWindow();
+    }
+
+    private void dispatchTypedString(final Component target, final String value) {
+        if (value == null || value.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            final char ch = value.charAt(i);
+            final int keyCode = KeyEvent.getExtendedKeyCodeForChar(ch);
+            final int modifiers = Character.isUpperCase(ch) ? KeyEvent.SHIFT_DOWN_MASK : 0;
+            dispatchKeyEvent(target, keyCode, modifiers, ch);
+        }
+    }
+
+    private static boolean tryReflectiveInvoke(final Component comp, final String methodName) {
+        try {
+            final Method m = comp.getClass().getMethod(methodName);
+            m.invoke(comp);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private Component dispatchKeyCombo(final String combo, final Window dispatchWindow) {
+        final Component target = resolveKeyTarget(dispatchWindow);
+        if (target == null) {
             throw new IllegalStateException("No focused component or window to receive key '" + combo + "'");
         }
         final String[] parts = combo.toLowerCase(Locale.ROOT).split("\\+");
@@ -465,17 +556,163 @@ public final class SwingDriver {
         }
         final String keyToken = parts[parts.length - 1].trim();
         final int keyCode = resolveKeyCode(keyToken);
-        final char keyChar = keyToken.length() == 1 ? keyToken.charAt(0) : KeyEvent.CHAR_UNDEFINED;
-        dispatchKeyEvent(focusOwner, keyCode, modifiers, keyChar);
+        final char keyChar = resolveKeyChar(keyToken);
+        dispatchKeyEvent(target, keyCode, modifiers, keyChar);
+        return target;
+    }
+
+    private Component resolveKeyTarget(final Window dispatchWindow) {
+        final Component focusOwner = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
+        if (focusOwner != null && focusOwner.isShowing()) {
+            return focusOwner;
+        }
+        // When OWS is not OS-foregrounded, KeyboardFocusManager.getFocusOwner() is null.
+        // Prefer any active showing modal dialog or lightweight EWT modal overlay (e.g., LOV / AlertPane)
+        // over the parent ExtendedFrame behind it.
+        if (dispatchWindow != null && dispatchWindow.isShowing()) {
+            if (isModalWindow(dispatchWindow)) {
+                final Component modalChild = findBestFocusableChild(dispatchWindow);
+                return modalChild != null ? modalChild : dispatchWindow;
+            }
+            final Component lwModal = findActiveLightweightModal(dispatchWindow);
+            if (lwModal != null) {
+                final Component modalChild = findBestFocusableChild(lwModal);
+                return modalChild != null ? modalChild : lwModal;
+            }
+        }
+        if (lastInteractedComponent != null && lastInteractedComponent.isShowing()) {
+            return lastInteractedComponent;
+        }
+        if (focusedSurface != null && focusedSurface.isShowing()) {
+            return focusedSurface;
+        }
+        return dispatchWindow != null ? dispatchWindow : rootWindow;
+    }
+
+    private Window findActiveModalOrDefaultWindow() throws Exception {
+        final List<Window> windows = AppContextSupport.getAllWindows();
+        for (int i = windows.size() - 1; i >= 0; i--) {
+            final Window w = windows.get(i);
+            final boolean isActiveModal = AppContextSupport.invokeOnTargetEdt(w, new Callable<Boolean>() {
+                @Override
+                public Boolean call() {
+                    return w.isShowing() && isModalWindow(w);
+                }
+            });
+            if (isActiveModal) {
+                return w;
+            }
+        }
+        if (rootWindow != null && rootWindow.isShowing()) {
+            return rootWindow;
+        }
+        return findDefaultShowingWindow();
+    }
+
+    private static boolean isModalWindow(final Window w) {
+        if (w == null) {
+            return false;
+        }
+        final String name = w.getClass().getName();
+        if (name.contains("SharedOwnerFrame")) {
+            return false;
+        }
+        if (w instanceof Dialog) {
+            return true;
+        }
+        final String simple = w.getClass().getSimpleName();
+        return simple.contains("Dialog") || simple.contains("Alert") || simple.contains("LOV") || simple.contains("Lov");
+    }
+
+    private static Component findActiveLightweightModal(final Component comp) {
+        if (comp == null || !comp.isShowing()) {
+            return null;
+        }
+        if (comp instanceof Container) {
+            final Component[] children = ((Container) comp).getComponents();
+            // Search children first (innermost / topmost modal wins)
+            for (int i = children.length - 1; i >= 0; i--) {
+                final Component nested = findActiveLightweightModal(children[i]);
+                if (nested != null) {
+                    return nested;
+                }
+            }
+        }
+        if (!(comp instanceof Window) && isLightweightModalClass(comp)) {
+            return comp;
+        }
+        return null;
+    }
+
+    private static boolean isLightweightModalClass(final Component comp) {
+        Class<?> c = comp.getClass();
+        while (c != null && c != Object.class) {
+            final String name = c.getSimpleName();
+            if (name.contains("ExtendedDialog")
+                    || name.contains("LWWindow")
+                    || name.contains("AlertPane")
+                    || name.contains("EwtDialog")
+                    || name.contains("LOVDialog")
+                    || name.contains("LovDialog")
+                    || "JOptionPane".equals(name)) {
+                return true;
+            }
+            c = c.getSuperclass();
+        }
+        return false;
+    }
+
+    private static Component findBestFocusableChild(final Component root) {
+        final List<Component> textCandidates = new ArrayList<>();
+        final List<Component> otherCandidates = new ArrayList<>();
+        collectFocusableChildren(root, textCandidates, otherCandidates);
+        if (!textCandidates.isEmpty()) {
+            return textCandidates.get(0);
+        }
+        if (!otherCandidates.isEmpty()) {
+            return otherCandidates.get(0);
+        }
+        return null;
+    }
+
+    private static void collectFocusableChildren(
+            final Component comp,
+            final List<Component> textCandidates,
+            final List<Component> otherCandidates
+    ) {
+        if (comp == null || !comp.isShowing() || !comp.isEnabled()) {
+            return;
+        }
+        if (comp instanceof JTextComponent || comp instanceof TextComponent || isOracleEwtTextComponent(comp)) {
+            textCandidates.add(comp);
+        } else if (comp instanceof AbstractButton || comp instanceof JComboBox) {
+            otherCandidates.add(comp);
+        }
+        if (comp instanceof Container) {
+            for (Component child : ((Container) comp).getComponents()) {
+                collectFocusableChildren(child, textCandidates, otherCandidates);
+            }
+        }
     }
 
     private void dispatchKeyEvent(final Component target, final int keyCode, final int modifiers, final char keyChar) {
         final long now = System.currentTimeMillis();
         target.dispatchEvent(new KeyEvent(target, KeyEvent.KEY_PRESSED, now, modifiers, keyCode, keyChar));
-        if (keyChar != KeyEvent.CHAR_UNDEFINED && modifiers == 0) {
-            target.dispatchEvent(new KeyEvent(target, KeyEvent.KEY_TYPED, now + 5, 0, KeyEvent.VK_UNDEFINED, keyChar));
+        final boolean hasNonShiftModifier = (modifiers & (KeyEvent.CTRL_DOWN_MASK | KeyEvent.ALT_DOWN_MASK | KeyEvent.META_DOWN_MASK)) != 0;
+        if (keyChar != KeyEvent.CHAR_UNDEFINED && !hasNonShiftModifier) {
+            target.dispatchEvent(new KeyEvent(target, KeyEvent.KEY_TYPED, now + 5, modifiers, KeyEvent.VK_UNDEFINED, keyChar));
         }
         target.dispatchEvent(new KeyEvent(target, KeyEvent.KEY_RELEASED, now + 10, modifiers, keyCode, keyChar));
+    }
+
+    private static char resolveKeyChar(final String token) {
+        if ("enter".equals(token) || "return".equals(token)) return '\n';
+        if ("tab".equals(token)) return '\t';
+        if ("escape".equals(token) || "esc".equals(token)) return '\u001b';
+        if ("space".equals(token)) return ' ';
+        if ("backspace".equals(token)) return '\b';
+        if (token.length() == 1) return token.charAt(0);
+        return KeyEvent.CHAR_UNDEFINED;
     }
 
     private int resolveKeyCode(final String token) {
