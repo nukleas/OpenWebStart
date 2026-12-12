@@ -98,8 +98,14 @@ public class DownloadInputStream extends InputStream {
     @Override
     public int read(final byte[] b, final int off, final int len) throws IOException {
         try {
-            final int count = super.read(b, off, len);
-            if (count < 0) {
+            if (firstRead.get()) {
+                onStart();
+                firstRead.set(false);
+            }
+            final int count = wrappedStream.read(b, off, len);
+            if (count > 0) {
+                update(count);
+            } else if (count < 0) {
                 onDone();
             }
             return count;
