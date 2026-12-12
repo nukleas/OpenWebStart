@@ -36,11 +36,13 @@ public class LinuxProxyProvider implements ProxyProvider {
 
 
     public LinuxProxyProvider(final DeploymentConfiguration config) throws IOException {
-
-        final LinuxProxySettings proxySettings = readGnomeProxyConfig()
+        this(config, readGnomeProxyConfig()
                 .orElseGet(() -> readSystemPropertiesProxyConfig()
                         .orElse(NO_PROXY_CONFIG)
-                );
+                ));
+    }
+
+    LinuxProxyProvider(final DeploymentConfiguration config, final LinuxProxySettings proxySettings) throws IOException {
 
         final LinuxProxyProvider.LinuxProxyMode mode = proxySettings.getMode();
         switch (mode) {
@@ -74,6 +76,7 @@ public class LinuxProxyProvider implements ProxyProvider {
                 proxySettings.getExceptionList().forEach(proxyConfiguration::addToBypassList);
                 proxyConfiguration.setBypassLocal(proxySettings.isLocalhostExcluded());
                 internalProvider = new ConfigBasedProvider(proxyConfiguration);
+                break;
             default:
                 throw new IllegalArgumentException("unknown linux proxy mode: " + mode);
         }
